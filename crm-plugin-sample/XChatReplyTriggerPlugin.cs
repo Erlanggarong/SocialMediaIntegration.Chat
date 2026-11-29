@@ -119,7 +119,11 @@ namespace SocialMediaIntegration.CrmPlugin
             {
                 var req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "POST";
-                req.Timeout = 5000;
+                req.Proxy = null; // Bypass proxy/WPAD IIS agar koneksi internal ke 'serve' tidak timeout
+                req.KeepAlive = false;
+                req.ServicePoint.Expect100Continue = false;
+                req.Timeout = 10000;
+                req.ReadWriteTimeout = 10000;
                 req.ContentLength = 0;
                 if (!string.IsNullOrEmpty(_apiKey))
                     req.Headers["X-Api-Key"] = _apiKey;

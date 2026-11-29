@@ -158,10 +158,15 @@
   (function () {
     "use strict";
 
-    // Konfigurasi CRM (Dynamics 365 / CRM 9.0 Web API)
+    // Konfigurasi CRM (Dynamics 365 / CRM 9.0 Web API & SOAP Custom Action)
     var DIRECTION_IN = 157570000;
     var DIRECTION_OUT = 157570001;
     var API_PATH = "/api/data/v9.0/";
+    var SOAP_PATH = "/XRMServices/2011/Organization.svc/web";
+    var ACTION_NAME = "bi_TwitterPostTwit";
+    var SYNC_ACTION_NAME = "bi_TwitterSyncInbox";
+    var SYNC_COOLDOWN_MS = 20000; // jeda minimal antar klik sync ke X API (20 detik)
+    var ENTITY_LOGICAL_NAME = "bi_twitter";
 
     var state = {
       mode: "dm",          // "dm" | "mention"
@@ -172,6 +177,8 @@
       pendingFiles: [],    // File[] yang akan dilampirkan ke Notes
       annotationsCache: {}, // activityid -> [{filename, mimetype, documentbody}]
       sending: false,
+      syncing: false,
+      lastSyncAt: { dm: 0, mention: 0 },
       timer: null
     };
 
@@ -219,7 +226,84 @@
       return window.location.origin + org;
     }
 
-    var BASE_API = getClientUrl() + API_PATH;
+    var CLIENT_URL = getClientUrl();
+    var BASE_API = CLIENT_URL + API_PATH;
+    var SOAP_URL = CLIENT_URL + SOAP_PATH;
+
+    function escapeXml(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&apos;");
+    }
+
+    // Trigger Custom Action CRM via SOAP Execute (bound dengan Target, atau global tanpa Target)
+    function executeAction(requestName, entityId, entityLogicalName, extraParams) {
+      extraParams = extraParams || {};
+      var cleanId = String(entityId || "").replace(/[{}']/g, "").trim();
+
+      var requestXML =
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">' +
+          '<s:Body>' +
+            '<Execute xmlns="http://schemas.microsoft.com/xrm/2011/Contracts/Services" xmlns:i="http://www.w3.org/2001/XMLSchema-instance">' +
+              '<request xmlns:a="http://schemas.microsoft.com/xrm/2011/Contracts">' +
+                '<a:Parameters xmlns:b="http://schemas.datacontract.org/2004/07/System.Collections.Generic">';
+
+      if (cleanId && entityLogicalName) {
+        requestXML +=
+                  '<a:KeyValuePairOfstringanyType>' +
+                    '<b:key>Target</b:key>' +
+                    '<b:value i:type="a:EntityReference">' +
+                      '<a:Id>' + escapeXml(cleanId) + '</a:Id>' +
+                      '<a:LogicalName>' + escapeXml(entityLogicalName) + '</a:LogicalName>' +
+                      '<a:Name i:nil="true" />' +
+                    '</b:value>' +
+                  '</a:KeyValuePairOfstringanyType>';
+      }
+
+      Object.keys(extraParams).forEach(function (key) {
+        requestXML +=
+          '<a:KeyValuePairOfstringanyType>' +
+            '<b:key>' + escapeXml(key) + '</b:key>' +
+            '<b:value i:type="c:string" xmlns:c="http://www.w3.org/2001/XMLSchema">' + escapeXml(extraParams[key]) + '</b:value>' +
+          '</a:KeyValuePairOfstringanyType>';
+      });
+
+      requestXML +=
+                '</a:Parameters>' +
+                '<a:RequestId i:nil="true" />' +
+                '<a:RequestName>' + escapeXml(requestName) + '</a:RequestName>' +
+              '</request>' +
+            '</Execute>' +
+          '</s:Body>' +
+        '</s:Envelope>';
+
+      return fetch(SOAP_URL, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/xml, text/xml, */*",
+          "Content-Type": "text/xml; charset=utf-8",
+          "SOAPAction": "http://schemas.microsoft.com/xrm/2011/Contracts/Services/IOrganizationService/Execute"
+        },
+        body: requestXML
+      }).then(function (resp) {
+        return resp.text().then(function (xmlText) {
+          if (!resp.ok) {
+            var faultMsg = resp.statusText || ("HTTP " + resp.status);
+            try {
+              var doc = new DOMParser().parseFromString(xmlText, "text/xml");
+              var fault = doc.getElementsByTagName("faultstring")[0];
+              if (fault && fault.textContent) faultMsg = fault.textContent;
+            } catch (e) { /* gunakan statusText */ }
+            throw new Error("Action " + requestName + " gagal: " + faultMsg);
+          }
+          return xmlText;
+        });
+      });
+    }
 
     function apiFetch(path, opts) {
       opts = opts || {};
@@ -435,17 +519,28 @@
 
         var meta = document.createElement("div");
         meta.className = "msg-meta";
+        var isPendingOut = isOut && !m.bi_twittid && m.statecode !== 1;
         var statusTxt = isOut
-          ? (m.bi_twittid || m.statecode === 1 ? "✓ Terkirim" : "⏳ Antrian kirim...")
+          ? (isPendingOut ? "⏳ Antrian kirim..." : "✓ Terkirim")
           : "";
         var encTag = state.mode === "dm" ? (m.bi_isencrypted ? "E2EE" : "Plain") : "";
         var metaHtml = escapeHtml(fmtTime(m.bi_createdat || m.createdon));
         if (encTag) metaHtml += " • " + encTag;
         if (statusTxt) metaHtml += " • " + statusTxt;
+        if (isPendingOut && m.activityid) {
+          metaHtml += ' • <a href="#" data-retry-action="' + escapeHtml(m.activityid) + '">Kirim sekarang</a>';
+        }
         if (state.mode === "mention" && !isOut && m.bi_twittid) {
           metaHtml += ' • <a href="#" data-reply-tweet="' + escapeHtml(m.bi_twittid) + '">Balas tweet ini</a>';
         }
         meta.innerHTML = metaHtml;
+        var retryLink = meta.querySelector("a[data-retry-action]");
+        if (retryLink) {
+          retryLink.onclick = function (ev) {
+            ev.preventDefault();
+            retrySendAction(m.activityid, !!m.bi_isdirectmessage);
+          };
+        }
         var replyLink = meta.querySelector("a[data-reply-tweet]");
         if (replyLink) {
           replyLink.onclick = function (ev) {
@@ -567,6 +662,71 @@
       });
     }
 
+    function scheduleStatusRefresh(delayMs) {
+      var ms = typeof delayMs === "number" && delayMs > 0 ? delayMs : 2500;
+      setTimeout(function () {
+        if (!state.sending && !state.syncing) loadConversations();
+      }, ms);
+    }
+
+    function syncAndRefresh() {
+      if (state.syncing) return;
+      var mode = state.mode;
+      var syncType = mode === "dm" ? "DM" : "MENTION";
+      var now = Date.now();
+
+      // Jika masih dalam masa cooldown, cukup muat ulang dari CRM agar tidak spam X API
+      if (!SYNC_ACTION_NAME || (now - (state.lastSyncAt[mode] || 0)) < SYNC_COOLDOWN_MS) {
+        loadConversations();
+        return;
+      }
+
+      state.syncing = true;
+      el.btnRefresh.disabled = true;
+      setStatus("Menarik " + (mode === "dm" ? "DM" : "Mention") + " terbaru dari X...");
+
+      executeAction(SYNC_ACTION_NAME, null, null, { SyncType: syncType })
+        .then(function () {
+          state.lastSyncAt[mode] = Date.now();
+          return loadConversations().then(function () {
+            setStatus("Penarikan dari X dipicu — memeriksa pesan baru...");
+            scheduleStatusRefresh(3000);
+            scheduleStatusRefresh(7000);
+          });
+        })
+        .catch(function (err) {
+          var errMsg = "Refresh CRM selesai, tetapi sync X gagal: " + err.message;
+          return loadConversations().then(function () {
+            setStatus(errMsg, true);
+          });
+        })
+        .finally(function () {
+          state.syncing = false;
+          el.btnRefresh.disabled = false;
+        });
+    }
+
+    function retrySendAction(activityId, isDm) {
+      if (state.sending || !activityId) return;
+      state.sending = true;
+      el.btnSend.disabled = true;
+      var replyType = isDm ? "DM" : "POST";
+      setStatus("Memicu action " + ACTION_NAME + " (" + replyType + ")...");
+
+      executeAction(ACTION_NAME, activityId, ENTITY_LOGICAL_NAME, { ReplyType: replyType })
+        .then(function () {
+          setStatus("Action " + ACTION_NAME + " berhasil dipicu — memperbarui status...");
+          return loadConversations().then(scheduleStatusRefresh);
+        })
+        .catch(function (err) {
+          setStatus("Gagal memicu action: " + err.message, true);
+        })
+        .finally(function () {
+          state.sending = false;
+          el.btnSend.disabled = false;
+        });
+    }
+
     function sendReply() {
       if (state.sending) return;
       var conv = getSelectedConversation();
@@ -580,6 +740,7 @@
       setStatus("Menyimpan balasan ke CRM...");
 
       var isDm = state.mode === "dm";
+      var replyType = isDm ? "DM" : "POST";
       var body = {
         bi_isdirectmessage: isDm,
         bi_direction: DIRECTION_OUT,
@@ -589,16 +750,21 @@
         description: text || "[Attachment]",
         subject: (isDm ? "Outgoing Direct Message - " : "Outgoing Mention Reply - ") + (text || "Attachment").slice(0, 120)
       };
+      if (isDm && conv.tweetLink) {
+        body.bi_tweetlink = conv.tweetLink;
+      }
       if (!isDm && state.selectedReplyTweetId) {
         body.bi_inreplystatusid = state.selectedReplyTweetId;
         body.bi_inreplytoscreenname = conv.screenName;
       }
 
       // Bila ada lampiran: buat bi_twitter dulu tanpa bi_replybody -> upload Notes ->
-      // baru PATCH bi_replybody agar saat Plugin CRM terpicu, lampiran sudah tersedia!
+      // PATCH bi_replybody -> lalu trigger Custom Action bi_TwitterPostTwit agar lampiran sudah siap.
       if (files.length === 0) {
         body.bi_replybody = text;
       }
+
+      var createdId = null;
 
       apiFetch("bi_twitters", {
         method: "POST",
@@ -607,10 +773,14 @@
       }).then(function (res) {
         var entityIdHeader = res.headers.get("OData-EntityId") || "";
         var match = entityIdHeader.match(/\(([^)]+)\)/);
-        var newId = match ? match[1].replace(/'/g, "") : null;
+        createdId = match ? match[1].replace(/[{}']/g, "").trim() : null;
+        if (!createdId) {
+          throw new Error("Record tersimpan tetapi ID record (OData-EntityId) tidak ditemukan.");
+        }
 
-        if (files.length === 0 || !newId) return null;
+        if (files.length === 0) return createdId;
 
+        setStatus("Mengunggah " + files.length + " lampiran ke CRM...");
         var uploadChain = Promise.resolve();
         files.forEach(function (f) {
           uploadChain = uploadChain.then(function () {
@@ -624,7 +794,7 @@
                   mimetype: f.type || "application/octet-stream",
                   documentbody: b64,
                   isdocument: true,
-                  "objectid_bi_twitter@odata.bind": "/bi_twitters(" + newId + ")"
+                  "objectid_bi_twitter@odata.bind": "/bi_twitters(" + createdId + ")"
                 })
               });
             });
@@ -632,18 +802,32 @@
         });
 
         return uploadChain.then(function () {
-          return apiFetch("bi_twitters(" + newId + ")", {
+          return apiFetch("bi_twitters(" + createdId + ")", {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ bi_replybody: text || "[Attachment]" })
           });
+        }).then(function () {
+          return createdId;
         });
-      }).then(function () {
+      }).then(function (recordId) {
+        // Kosongkan composer begitu record & lampiran tersimpan agar tidak dobel kirim bila action gagal
         el.txtReply.value = "";
         state.pendingFiles = [];
         renderFileChips();
-        return loadConversations();
+
+        setStatus("Mengirim via action " + ACTION_NAME + " (" + replyType + ")...");
+        return executeAction(ACTION_NAME, recordId, ENTITY_LOGICAL_NAME, { ReplyType: replyType });
+      }).then(function () {
+        setStatus("Terkirim ke action " + ACTION_NAME + " — memuat ulang...");
+        return loadConversations().then(scheduleStatusRefresh);
       }).catch(function (err) {
+        if (createdId) {
+          var errMsg = "Tersimpan di CRM, tetapi " + err.message + " (klik 'Kirim sekarang' pada pesan untuk coba lagi)";
+          return loadConversations().then(function () {
+            setStatus(errMsg, true);
+          });
+        }
         setStatus("Gagal kirim balasan: " + err.message, true);
       }).finally(function () {
         state.sending = false;
@@ -689,7 +873,7 @@
       loadConversations();
     };
     el.search.oninput = renderConvList;
-    el.btnRefresh.onclick = loadConversations;
+    el.btnRefresh.onclick = syncAndRefresh;
     el.chkAuto.onchange = setupAutoRefresh;
     el.btnAttach.onclick = function () { el.fileInput.click(); };
     el.fileInput.onchange = function () {
