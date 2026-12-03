@@ -53,6 +53,7 @@
     .badge-e2ee { background: var(--badge-e2ee); color: var(--badge-e2ee-text); }
     .badge-plain { background: var(--badge-plain); color: var(--badge-plain-text); }
     .badge-count { background: #e2e8f0; color: #334155; }
+    .badge-case { background: #dbeafe; color: #1e40af; }
     .btn { padding: 6px 11px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; font-size: 12.5px; font-weight: 600; }
     .btn:hover { background: #f1f5f9; }
     .btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); }
@@ -127,6 +128,9 @@
           <p id="hdrSub">-</p>
         </div>
         <div class="chat-actions">
+          <a id="hdrRegarding" class="btn" href="#" target="_blank" rel="noopener" style="display:none;text-decoration:none;" title="Buka Case / Regarding terkait di CRM">Buka Case</a>
+          <a id="hdrPrecontact" class="btn" href="#" target="_blank" rel="noopener" style="display:none;text-decoration:none;" title="Buka record Pre-Contact di CRM">Pre-Contact</a>
+          <a id="hdrCrmRecord" class="btn" href="#" target="_blank" rel="noopener" style="display:none;text-decoration:none;" title="Buka record aktivitas bi_twitter di CRM">Buka di CRM</a>
           <a id="hdrLink" class="btn" href="#" target="_blank" rel="noopener" style="display:none;text-decoration:none;">Buka di X</a>
         </div>
       </div>
@@ -176,6 +180,17 @@
       selectedReplyTweetId: null, // untuk balas mention spesifik
       pendingFiles: [],    // File[] yang akan dilampirkan ke Notes
       annotationsCache: {}, // activityid -> [{filename, mimetype, documentbody}]
+      relMap: null,        // cache ManyToOneRelationships bi_twitter ("attr:target" -> navProp)
+      entitySetCache: {
+        incident: "incidents",
+        contact: "contacts",
+        account: "accounts",
+        lead: "leads",
+        opportunity: "opportunities",
+        bi_precontact: "bi_precontacts",
+        systemuser: "systemusers"
+      },
+      currentUserId: null,
       sending: false,
       syncing: false,
       lastSyncAt: { dm: 0, mention: 0 },
@@ -193,6 +208,9 @@
       chatHeader: document.getElementById("chatHeader"),
       hdrName: document.getElementById("hdrName"),
       hdrSub: document.getElementById("hdrSub"),
+      hdrRegarding: document.getElementById("hdrRegarding"),
+      hdrPrecontact: document.getElementById("hdrPrecontact"),
+      hdrCrmRecord: document.getElementById("hdrCrmRecord"),
       hdrLink: document.getElementById("hdrLink"),
       messages: document.getElementById("messages"),
       composer: document.getElementById("composer"),
@@ -229,6 +247,75 @@
     var CLIENT_URL = getClientUrl();
     var BASE_API = CLIENT_URL + API_PATH;
     var SOAP_URL = CLIENT_URL + SOAP_PATH;
+
+    function getXrm() {
+      try {
+        if (window.Xrm) return window.Xrm;
+      } catch (e) { /* abaikan */ }
+      try {
+        if (window.parent && window.parent.Xrm) return window.parent.Xrm;
+      } catch (e) { /* abaikan */ }
+      try {
+        if (window.top && window.top.Xrm) return window.top.Xrm;
+      } catch (e) { /* abaikan */ }
+      return null;
+    }
+
+    function cleanGuid(id) {
+      return String(id || "").replace(/[{}']/g, "").trim();
+    }
+
+    function buildCrmRecordUrl(entityName, recordId) {
+      var id = cleanGuid(recordId);
+      if (!entityName || !id) return "#";
+      return CLIENT_URL + "/main.aspx?etn=" + encodeURIComponent(entityName) +
+             "&id=" + encodeURIComponent("{" + id + "}") +
+             "&pagetype=entityrecord";
+    }
+
+    function openCrmRecord(entityName, recordId) {
+      var id = cleanGuid(recordId);
+      if (!entityName || !id) return;
+      var fallbackUrl = buildCrmRecordUrl(entityName, id);
+      var xrm = getXrm();
+      try {
+        if (xrm && xrm.Navigation && xrm.Navigation.openForm) {
+          var res = xrm.Navigation.openForm({
+            entityName: entityName,
+            entityId: id,
+            openInNewWindow: true
+          });
+          if (res && typeof res.then === "function") {
+            res.then(null, function () { window.open(fallbackUrl, "_blank", "noopener"); });
+          }
+          return;
+        }
+        if (xrm && xrm.Utility && xrm.Utility.openEntityForm) {
+          xrm.Utility.openEntityForm(entityName, id, null, { openInNewWindow: true });
+          return;
+        }
+      } catch (e) { /* fallback ke window.open */ }
+      window.open(fallbackUrl, "_blank", "noopener");
+    }
+
+    function bindCrmLink(anchorEl, entityName, recordId, labelText, titleText) {
+      var id = cleanGuid(recordId);
+      if (!entityName || !id) {
+        anchorEl.style.display = "none";
+        anchorEl.href = "#";
+        anchorEl.onclick = null;
+        return;
+      }
+      anchorEl.href = buildCrmRecordUrl(entityName, id);
+      if (labelText) anchorEl.textContent = labelText;
+      if (titleText) anchorEl.title = titleText;
+      anchorEl.style.display = "inline-block";
+      anchorEl.onclick = function (ev) {
+        if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.button === 1) return;
+        ev.preventDefault();
+        openCrmRecord(entityName, id);
+      };
+    }
 
     function escapeXml(s) {
       return String(s == null ? "" : s)
@@ -346,6 +433,17 @@
       return (r.description && r.description.trim()) ? r.description : (r.bi_replybody || r.subject || "");
     }
 
+    function getRegardingInfo(r) {
+      if (!r || !r._regardingobjectid_value) return null;
+      var entity = r["_regardingobjectid_value@Microsoft.Dynamics.CRM.lookuplogicalname"] || "";
+      if (!entity) return null;
+      return {
+        id: r._regardingobjectid_value,
+        entity: entity,
+        name: r["_regardingobjectid_value@OData.Community.Display.V1.FormattedValue"] || ""
+      };
+    }
+
     function loadConversations() {
       setStatus("Memuat percakapan...");
       var isDmFilter = state.mode === "dm" ? "bi_isdirectmessage eq true" : "bi_isdirectmessage eq false";
@@ -355,14 +453,18 @@
         "bi_createdat", "overriddencreatedon", "createdon", "description",
         "bi_replybody", "subject", "bi_tweetlink", "bi_inreplystatusid",
         "bi_media1", "bi_media2", "bi_media3", "bi_media4",
-        "statecode", "statuscode", "_bi_precontact_value"
+        "statecode", "statuscode", "_bi_precontact_value", "_regardingobjectid_value"
       ].join(",");
 
       var path = "bi_twitters?$filter=" + encodeURIComponent(isDmFilter) +
                  "&$select=" + encodeURIComponent(select) +
                  "&$orderby=createdon desc&$top=500";
 
-      return apiFetch(path).then(function (res) {
+      return apiFetch(path, {
+        headers: {
+          "Prefer": 'odata.include-annotations="Microsoft.Dynamics.CRM.lookuplogicalname,OData.Community.Display.V1.FormattedValue"'
+        }
+      }).then(function (res) {
         state.records = (res.data && res.data.value) ? res.data.value : [];
         buildGroups();
         renderConvList();
@@ -387,6 +489,8 @@
             name: r.bi_username || r.bi_userscreenname || key,
             screenName: r.bi_userscreenname || r.bi_userid || "",
             precontactId: r._bi_precontact_value || null,
+            primaryActivityId: null,
+            regarding: null,
             tweetLink: r.bi_tweetlink || "",
             hasEncrypted: false,
             messages: [],
@@ -407,6 +511,22 @@
       var list = Object.keys(map).map(function (k) {
         var g = map[k];
         g.messages.sort(function (a, b) { return msgTimestamp(a) - msgTimestamp(b); });
+        // Tentukan record bi_twitter utama untuk header (prioritas pesan masuk terbaru agar mudah Convert to Case)
+        var lastAnyId = null;
+        var lastInId = null;
+        var lastRegarding = null;
+        for (var i = g.messages.length - 1; i >= 0; i--) {
+          var m = g.messages[i];
+          if (!lastAnyId && m.activityid) lastAnyId = m.activityid;
+          if (!lastInId && m.bi_direction === DIRECTION_IN && m.activityid) lastInId = m.activityid;
+          if (!lastRegarding) {
+            var reg = getRegardingInfo(m);
+            if (reg) lastRegarding = reg;
+          }
+          if (lastAnyId && lastInId && lastRegarding) break;
+        }
+        g.primaryActivityId = lastInId || lastAnyId;
+        g.regarding = lastRegarding;
         return g;
       });
       list.sort(function (a, b) { return b.latestTs - a.latestTs; });
@@ -438,6 +558,10 @@
         var encBadge = state.mode === "dm"
           ? (c.hasEncrypted ? '<span class="badge badge-e2ee">E2EE</span>' : '<span class="badge badge-plain">Plain</span>')
           : '<span class="badge badge-count">Mention</span>';
+        var caseBadge = c.regarding
+          ? ' <span class="badge badge-case" title="' + escapeHtml(c.regarding.name || c.regarding.entity) + '">' +
+            (c.regarding.entity === "incident" ? "Case" : "Linked") + '</span>'
+          : "";
 
         item.innerHTML =
           '<div class="avatar">' + escapeHtml(initials) + '</div>' +
@@ -447,7 +571,7 @@
               '<span class="conv-time">' + escapeHtml(fmtTime(last.bi_createdat || last.createdon)) + '</span>' +
             '</div>' +
             '<div class="conv-sub">' + escapeHtml((last.bi_direction === DIRECTION_OUT ? "Anda: " : "") + msgText(last)) + '</div>' +
-            '<div class="conv-meta">' + encBadge + ' <span class="badge badge-count">' + c.messages.length + ' pesan</span></div>' +
+            '<div class="conv-meta">' + encBadge + ' <span class="badge badge-count">' + c.messages.length + ' pesan</span>' + caseBadge + '</div>' +
           '</div>';
         el.convList.appendChild(item);
       });
@@ -480,6 +604,21 @@
       el.hdrSub.textContent = (state.mode === "dm" ? "Direct Message" : "Mention Publik") +
                               (conv.userId ? " • User ID: " + conv.userId : "") +
                               " • " + conv.messages.length + " pesan";
+      if (conv.regarding) {
+        var regLabel = conv.regarding.entity === "incident" ? "Buka Case" : "Buka Regarding";
+        var regTitle = (conv.regarding.name ? conv.regarding.name + " — " : "") + "Buka di CRM";
+        bindCrmLink(el.hdrRegarding, conv.regarding.entity, conv.regarding.id, regLabel, regTitle);
+      } else {
+        bindCrmLink(el.hdrRegarding, null, null);
+      }
+      bindCrmLink(el.hdrPrecontact, "bi_precontact", conv.precontactId, "Pre-Contact", "Buka record Pre-Contact di CRM");
+      bindCrmLink(
+        el.hdrCrmRecord,
+        ENTITY_LOGICAL_NAME,
+        conv.primaryActivityId,
+        "Buka di CRM",
+        "Buka aktivitas bi_twitter terbaru di CRM (untuk Convert to Case / detail)"
+      );
       if (conv.tweetLink) {
         el.hdrLink.href = conv.tweetLink;
         el.hdrLink.style.display = "inline-block";
@@ -527,6 +666,22 @@
         var metaHtml = escapeHtml(fmtTime(m.bi_createdat || m.createdon));
         if (encTag) metaHtml += " • " + encTag;
         if (statusTxt) metaHtml += " • " + statusTxt;
+        if (m.activityid) {
+          var crmUrl = buildCrmRecordUrl(ENTITY_LOGICAL_NAME, m.activityid);
+          metaHtml += ' • <a href="' + escapeHtml(crmUrl) + '" target="_blank" rel="noopener" ' +
+                      'data-open-entity="' + escapeHtml(ENTITY_LOGICAL_NAME) + '" ' +
+                      'data-open-id="' + escapeHtml(m.activityid) + '" ' +
+                      'title="Buka record bi_twitter ini di CRM (Convert to Case / detail)">Buka di CRM</a>';
+        }
+        var mReg = getRegardingInfo(m);
+        if (mReg) {
+          var regUrl = buildCrmRecordUrl(mReg.entity, mReg.id);
+          var mRegLabel = mReg.entity === "incident" ? "Buka Case" : "Buka Regarding";
+          metaHtml += ' • <a href="' + escapeHtml(regUrl) + '" target="_blank" rel="noopener" ' +
+                      'data-open-entity="' + escapeHtml(mReg.entity) + '" ' +
+                      'data-open-id="' + escapeHtml(mReg.id) + '" ' +
+                      'title="' + escapeHtml(mReg.name || mRegLabel) + '">' + escapeHtml(mRegLabel) + '</a>';
+        }
         if (isPendingOut && m.activityid) {
           metaHtml += ' • <a href="#" data-retry-action="' + escapeHtml(m.activityid) + '">Kirim sekarang</a>';
         }
@@ -534,6 +689,16 @@
           metaHtml += ' • <a href="#" data-reply-tweet="' + escapeHtml(m.bi_twittid) + '">Balas tweet ini</a>';
         }
         meta.innerHTML = metaHtml;
+        var crmLinks = meta.querySelectorAll("a[data-open-id]");
+        for (var j = 0; j < crmLinks.length; j++) {
+          (function (linkEl) {
+            linkEl.onclick = function (ev) {
+              if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.button === 1) return;
+              ev.preventDefault();
+              openCrmRecord(linkEl.getAttribute("data-open-entity"), linkEl.getAttribute("data-open-id"));
+            };
+          })(crmLinks[j]);
+        }
         var retryLink = meta.querySelector("a[data-retry-action]");
         if (retryLink) {
           retryLink.onclick = function (ev) {
@@ -727,6 +892,149 @@
         });
     }
 
+    function ensureTwitterMetadata() {
+      if (state.relMap) return Promise.resolve(state.relMap);
+      var path = "EntityDefinitions(LogicalName='" + ENTITY_LOGICAL_NAME + "')/ManyToOneRelationships" +
+                 "?$select=ReferencingAttribute,ReferencedEntity,ReferencingEntityNavigationPropertyName";
+      return apiFetch(path).then(function (res) {
+        var map = {};
+        ((res.data && res.data.value) || []).forEach(function (rel) {
+          var attr = (rel.ReferencingAttribute || "").toLowerCase();
+          var target = (rel.ReferencedEntity || "").toLowerCase();
+          var nav = rel.ReferencingEntityNavigationPropertyName || "";
+          if (attr && target && nav) {
+            map[attr + ":" + target] = nav;
+          }
+        });
+        state.relMap = map;
+        return map;
+      }).catch(function () {
+        return {};
+      });
+    }
+
+    function getLookupNavName(relMap, attrLogicalName, targetEntityLogicalName, fallbackName) {
+      var key = String(attrLogicalName || "").toLowerCase() + ":" + String(targetEntityLogicalName || "").toLowerCase();
+      if (relMap && relMap[key]) return relMap[key];
+      return fallbackName || null;
+    }
+
+    function getEntitySetName(logicalName) {
+      var key = String(logicalName || "").toLowerCase();
+      if (!key) return Promise.resolve(null);
+      if (state.entitySetCache[key]) return Promise.resolve(state.entitySetCache[key]);
+      var path = "EntityDefinitions(LogicalName='" + encodeURIComponent(key) + "')?$select=EntitySetName";
+      return apiFetch(path).then(function (res) {
+        var setName = res.data && res.data.EntitySetName ? res.data.EntitySetName : null;
+        if (setName) state.entitySetCache[key] = setName;
+        return setName;
+      }).catch(function () {
+        return null;
+      });
+    }
+
+    function getCurrentCrmUserId() {
+      if (state.currentUserId) return Promise.resolve(state.currentUserId);
+      var xrm = getXrm();
+      try {
+        var raw = null;
+        if (xrm && xrm.Utility && xrm.Utility.getGlobalContext) {
+          var ctx = xrm.Utility.getGlobalContext();
+          if (ctx && ctx.userSettings && ctx.userSettings.userId) raw = ctx.userSettings.userId;
+        }
+        if (!raw && xrm && xrm.Page && xrm.Page.context && xrm.Page.context.getUserId) {
+          raw = xrm.Page.context.getUserId();
+        }
+        var cleaned = cleanGuid(raw);
+        if (cleaned) {
+          state.currentUserId = cleaned;
+          return Promise.resolve(cleaned);
+        }
+      } catch (e) { /* fallback ke WhoAmI */ }
+
+      return apiFetch("WhoAmI").then(function (res) {
+        var uid = cleanGuid(res.data && res.data.UserId);
+        if (uid) state.currentUserId = uid;
+        return uid || null;
+      }).catch(function () {
+        return null;
+      });
+    }
+
+    function resolveConversationRecipient(conv) {
+      var fromPrecontact = conv.precontactId
+        ? apiFetch("bi_precontacts(" + cleanGuid(conv.precontactId) + ")?$select=_bi_contact_value")
+            .then(function (res) {
+              var cid = cleanGuid(res.data && res.data._bi_contact_value);
+              return cid ? { id: cid, entity: "contact" } : null;
+            })
+            .catch(function () { return null; })
+        : Promise.resolve(null);
+
+      return fromPrecontact.then(function (found) {
+        if (found) return found;
+        if (!conv.primaryActivityId) return null;
+        var filter = "_activityid_value eq " + cleanGuid(conv.primaryActivityId) + " and participationtypemask eq 1";
+        var path = "activityparties?$filter=" + encodeURIComponent(filter) + "&$select=_partyid_value&$top=5";
+        return apiFetch(path, {
+          headers: { "Prefer": 'odata.include-annotations="Microsoft.Dynamics.CRM.lookuplogicalname"' }
+        }).then(function (res) {
+          var rows = (res.data && res.data.value) || [];
+          for (var i = 0; i < rows.length; i++) {
+            var pid = cleanGuid(rows[i]._partyid_value);
+            var pent = rows[i]["_partyid_value@Microsoft.Dynamics.CRM.lookuplogicalname"] || "";
+            if (pid && pent && pent !== "systemuser") {
+              return { id: pid, entity: pent };
+            }
+          }
+          return null;
+        }).catch(function () {
+          return null;
+        });
+      });
+    }
+
+    function resolveReplyHeaderBindings(conv, isDm) {
+      // Untuk mention yang membalas tweet tertentu, prioritaskan Regarding milik tweet target bila ada
+      var targetRegarding = conv.regarding || null;
+      if (!isDm && state.selectedReplyTweetId) {
+        for (var i = conv.messages.length - 1; i >= 0; i--) {
+          if (conv.messages[i].bi_twittid === state.selectedReplyTweetId) {
+            var mReg = getRegardingInfo(conv.messages[i]);
+            if (mReg) targetRegarding = mReg;
+            break;
+          }
+        }
+      }
+
+      return Promise.all([
+        ensureTwitterMetadata(),
+        getCurrentCrmUserId(),
+        resolveConversationRecipient(conv),
+        targetRegarding ? getEntitySetName(targetRegarding.entity) : Promise.resolve(null)
+      ]).then(function (results) {
+        var relMap = results[0];
+        var myUserId = results[1];
+        var recipient = results[2];
+        var regardingSet = results[3];
+
+        var recipientSetPromise = recipient
+          ? getEntitySetName(recipient.entity)
+          : Promise.resolve(null);
+
+        return recipientSetPromise.then(function (recipientSet) {
+          return {
+            relMap: relMap,
+            myUserId: myUserId,
+            recipient: recipient,
+            recipientSet: recipientSet,
+            regarding: targetRegarding,
+            regardingSet: regardingSet
+          };
+        });
+      });
+    }
+
     function sendReply() {
       if (state.sending) return;
       var conv = getSelectedConversation();
@@ -766,10 +1074,46 @@
 
       var createdId = null;
 
-      apiFetch("bi_twitters", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
+      resolveReplyHeaderBindings(conv, isDm).then(function (ctx) {
+        // 1. Precontact dari header percakapan
+        if (conv.precontactId) {
+          var preNav = getLookupNavName(ctx.relMap, "bi_precontact", "bi_precontact", "bi_Precontact_bi_twitter");
+          if (preNav) {
+            body[preNav + "@odata.bind"] = "/bi_precontacts(" + cleanGuid(conv.precontactId) + ")";
+          }
+        }
+
+        // 2. Regarding (Case / entitas terkait) dari header percakapan
+        if (ctx.regarding && ctx.regarding.id && ctx.regarding.entity && ctx.regardingSet) {
+          var regFallback = "regardingobjectid_" + ctx.regarding.entity + "_" + ENTITY_LOGICAL_NAME;
+          var regNav = getLookupNavName(ctx.relMap, "regardingobjectid", ctx.regarding.entity, regFallback);
+          if (regNav) {
+            body[regNav + "@odata.bind"] = "/" + ctx.regardingSet + "(" + cleanGuid(ctx.regarding.id) + ")";
+          }
+        }
+
+        // 3. Activity Parties: From (User CRM pengirim) & To (Contact/penerima dari header)
+        var parties = [];
+        if (ctx.myUserId) {
+          parties.push({
+            "partyid_systemuser@odata.bind": "/systemusers(" + ctx.myUserId + ")",
+            participationtypemask: 1
+          });
+        }
+        if (ctx.recipient && ctx.recipient.id && ctx.recipient.entity && ctx.recipientSet) {
+          var toParty = { participationtypemask: 2 };
+          toParty["partyid_" + ctx.recipient.entity + "@odata.bind"] = "/" + ctx.recipientSet + "(" + cleanGuid(ctx.recipient.id) + ")";
+          parties.push(toParty);
+        }
+        if (parties.length > 0) {
+          body.bi_twitter_activity_parties = parties;
+        }
+
+        return apiFetch("bi_twitters", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
       }).then(function (res) {
         var entityIdHeader = res.headers.get("OData-EntityId") || "";
         var match = entityIdHeader.match(/\(([^)]+)\)/);
