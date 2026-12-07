@@ -158,6 +158,8 @@ internal static class KeyManagementCommands
         var pinBytes = Encoding.UTF8.GetBytes(pinStr);
         try
         {
+            // Teruskan X_PROXY_URL ke HTTPS_PROXY proses bila belum diset agar native Juicebox client ikut lewat proxy.
+            client.NetworkOptions.ApplyProcessEnvForNativeClientIfNeeded();
             Console.WriteLine("Membuka kunci dari Juicebox realms...");
             using var chat = new XChat(juiceboxJson);
             await chat.UnlockAsync(pinBytes);

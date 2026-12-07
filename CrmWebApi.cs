@@ -46,12 +46,9 @@ public sealed class CrmWebApi : IDisposable
             throw new ArgumentException(
                 $"Url CRM tidak valid (harus absolute http/https): '{ApiBase}' — periksa env var CRM_CONNECTION_STRING.",
                 nameof(connectionString));
-        var handler = new HttpClientHandler
-        {
-            Credentials = new NetworkCredential(user, pass ?? "", domain ?? ""),
-            PreAuthenticate = true,
-        };
-        _http = new HttpClient(handler) { BaseAddress = baseUri, Timeout = TimeSpan.FromSeconds(60) };
+        var netOpts = HttpNetworkOptions.ForCrm();
+        var serverCreds = new NetworkCredential(user, pass ?? "", domain ?? "");
+        _http = netOpts.CreateHttpClient(baseAddress: baseUri, serverCredentials: serverCreds, preAuthenticate: true);
         _http.DefaultRequestHeaders.Accept.Clear();
         _http.DefaultRequestHeaders.Accept.Add(
             new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));

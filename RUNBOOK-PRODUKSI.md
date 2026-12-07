@@ -59,6 +59,23 @@ $env:CRM_SEND_REPLIES_SINCE = "2026-11-24"
 # $env:CRM_REPLY_STATUS_OPEN     = "1"
 # $env:CRM_REPLY_STATUS_SENT     = "157570001"
 # $env:CRM_REPLY_STATUS_INACTIVE = "1"            # statecode Completed/Inactive setelah terkirim
+
+# Opsional — Multi-TLS & Multi-Proxy khusus X API (tidak mengganggu koneksi CRM internal)
+# $env:X_TLS_PROTOCOL                  = "tls12"                   # tls12 | tls13 | tls12,tls13 | default
+# $env:X_PROXY_URL                     = "http://10.x.x.x:8080"    # http:// | https:// | socks5:// | socks4:// | none
+# $env:X_PROXY_USERNAME                = "DOMAIN\svc_proxy"        # opsional (bisa juga inline http://user:pass@host:port)
+# $env:X_PROXY_PASSWORD                = "<password-proxy>"        # opsional
+# $env:X_PROXY_AUTH_TYPE               = "auto"                    # auto | basic | ntlm | negotiate | digest
+# $env:X_PROXY_USE_DEFAULT_CREDENTIALS = "true"                    # alternatif: pakai SSO/AD akun service account
+# $env:X_PROXY_BYPASS                  = "localhost,127.0.0.1"     # opsional
+# $env:X_HTTP_TIMEOUT_SEC              = "60"                      # opsional (5-600 detik)
+# $env:CRM_BYPASS_PROXY                = "true"                    # paksa koneksi CRM direct (abaikan proxy sistem)
+# $env:CRM_TLS_PROTOCOL                = "tls12"                   # opsional bila CRM HTTPS butuh TLS tertentu
+```
+
+Untuk menguji konfigurasi TLS & Proxy sebelum menjalankan `sync` / `inspect-keys`:
+```powershell
+.\SocialMediaIntegration.Chat.exe check-network
 ```
 
 ---

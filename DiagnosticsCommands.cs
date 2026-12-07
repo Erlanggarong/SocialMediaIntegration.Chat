@@ -437,6 +437,94 @@ internal static class DiagnosticsCommands
         return failures > 0 ? 1 : 0;
     }
 
+    // ---------------- check-network ----------------
+
+    /// <summary>
+    /// Uji koneksi HTTPS ke X API memakai konfigurasi X_TLS_PROTOCOL &amp; X_PROXY_* saat ini,
+    /// serta cetak ringkasan sertifikat TLS &amp; status HTTP (401 = jaringan &amp; TLS ke X API sukses).
+    /// </summary>
+    public static async Task<int> CheckNetworkAsync(string[] args)
+    {
+        var targetUrl = args.Length > 1 && !args[1].StartsWith('-')
+            ? args[1]
+            : "https://api.x.com/2/users/me";
+
+        Console.WriteLine("=== check-network: uji konfigurasi Multi-TLS & Multi-Proxy ===\n");
+
+        HttpNetworkOptions xOpts;
+        try
+        {
+            xOpts = HttpNetworkOptions.ForXApi();
+            Console.WriteLine($"  Konfigurasi X   : {xOpts.Describe()}");
+            if (xOpts.ProxyBypassList.Count > 0)
+                Console.WriteLine($"  Bypass X        : {string.Join(", ", xOpts.ProxyBypassList)}");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"  GAGAL parsing konfigurasi X_*: {ex.Message}");
+            return 2;
+        }
+
+        try
+        {
+            var crmOpts = HttpNetworkOptions.ForCrm();
+            Console.WriteLine($"  Konfigurasi CRM : {crmOpts.Describe()}");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"  [peringatan] konfigurasi CRM_* tidak valid: {ex.Message}");
+        }
+
+        Console.WriteLine($"\nMenguji GET {targetUrl} ...");
+        string? certSubject = null;
+        string? certIssuer = null;
+        System.Net.Security.SslPolicyErrors? certErrors = null;
+
+        using var http = xOpts.CreateHttpClient(certInspector: (cert, errors) =>
+        {
+            certSubject = cert?.Subject;
+            certIssuer = cert?.Issuer;
+            certErrors = errors;
+        });
+
+        try
+        {
+            using var resp = await http.GetAsync(targetUrl);
+            var body = await resp.Content.ReadAsStringAsync();
+            var snippet = body.Length > 200 ? body[..200] + "..." : body;
+
+            Console.WriteLine($"  HTTP Status     : {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            if (certSubject is not null)
+                Console.WriteLine($"  Cert Subject    : {certSubject}");
+            if (certIssuer is not null)
+                Console.WriteLine($"  Cert Issuer     : {certIssuer}");
+            if (certErrors is not null)
+                Console.WriteLine($"  Cert Errors     : {certErrors}");
+            if (!string.IsNullOrWhiteSpace(snippet))
+                Console.WriteLine($"  Body (ringkas)  : {snippet.Replace("\r", " ").Replace("\n", " ")}");
+
+            var isXApiReached = (int)resp.StatusCode is 200 or 401 or 403;
+            Console.WriteLine(isXApiReached
+                ? "\n=== check-network BERHASIL: koneksi TLS + Proxy menembus hingga server tujuan ==="
+                : "\n=== check-network SELESAI dengan status tak terduga (periksa body / proxy block page) ===");
+            return isXApiReached ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"\n  GAGAL konek: {ex.GetType().Name}: {ex.Message}");
+            var inner = ex.InnerException;
+            while (inner is not null)
+            {
+                Console.Error.WriteLine($"    -> {inner.GetType().Name}: {inner.Message}");
+                inner = inner.InnerException;
+            }
+            if (certIssuer is not null)
+                Console.Error.WriteLine($"  Cert Issuer     : {certIssuer} (errors: {certErrors})");
+            Console.Error.WriteLine("\n=== check-network GAGAL ===");
+            return 1;
+        }
+    }
+
     private static int IndexOf(byte[] haystack, byte[] needle, int needleStart, int length)
     {
         for (var i = 0; i + length <= haystack.Length; i++)

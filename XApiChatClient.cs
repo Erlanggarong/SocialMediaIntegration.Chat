@@ -26,10 +26,17 @@ public sealed class XApiChatClient : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
+    private readonly HttpClient _http;
     private readonly XCredentials _cred;
 
-    public XApiChatClient(XCredentials cred) => _cred = cred;
+    public HttpNetworkOptions NetworkOptions { get; }
+
+    public XApiChatClient(XCredentials cred, HttpNetworkOptions? networkOptions = null)
+    {
+        _cred = cred;
+        NetworkOptions = networkOptions ?? HttpNetworkOptions.ForXApi();
+        _http = NetworkOptions.CreateHttpClient();
+    }
 
     public void Dispose() => _http.Dispose();
 

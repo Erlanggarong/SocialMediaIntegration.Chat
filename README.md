@@ -29,6 +29,7 @@ CRM Antrian (bi_twitters.bi_replybody) ─────────────�
 | `KeyStore.cs` | Penyimpanan kunci privat & `ConversationKeys` terenkripsi **Windows DPAPI (`CurrentUser`)** di `%LOCALAPPDATA%\BICARA\SocialMediaIntegration.Chat\chat_keys.dat`. |
 | `OAuth1.cs` | Penandatanganan OAuth 1.0a (HMAC-SHA1), masking prompt secret, dan retry terkendali (429/5xx). |
 | `XApiChatClient.cs` | Klien REST X API v2 (X Chat E2EE, public keys + `juicebox_config`, `/2/dm_events`, `/2/dm_conversations`, `/2/users` batch 100 ID). |
+| `HttpNetworkOptions.cs` | Konfigurasi Multi-TLS (`tls12`, `tls13`, `tls12,tls13`, dll.) & Multi-Proxy (Direct, System, HTTP/HTTPS/SOCKS4/SOCKS5, auth Basic/NTLM/Negotiate/AD) terpisah untuk `X_*` dan `CRM_*`. |
 | `CrmWebApi.cs` | Klien REST Dynamics CRM on-premise (`/api/data/v9.0/`) dengan autentikasi NTLM, paging `@odata.nextLink`, dan resolusi relasi lookup dari `$metadata`. |
 | `CrmChatSink.cs` | Mapping `ChatMessage` (E2EE & plaintext) ke entitas `bi_twitters`, deduplikasi `bi_twittid`, `bi_precontacts`, dan `bi_twitter_activity_parties`. |
 | `CrmUtility.cs` | Helper konversi timestamp ISO 8601 & epoch milliseconds UTC. |
@@ -64,11 +65,12 @@ Jalankan `SocialMediaIntegration.Chat.exe --help` (atau tanpa argumen) untuk mel
 | `verify-keys` | Uji konsistensi kriptografi `chat_keys.dat` lokal tanpa jaringan. |
 | `register-keys` | Registrasi public key lokal ke X API (kuota 5 req/24 jam; reconcile via GET terlebih dahulu). |
 
-### Diagnostik Offline
+### Diagnostik
 | Perintah | Alias Lama | Fungsi |
 |---|---|---|
 | `check-native` | `fase1` | Uji load native `chat_xdk_ffi.dll`, round-trip kunci 64B, & dekripsi `fixtures/sdk_vectors.json`. |
 | `check-keystore` | `fase2` | Uji DPAPI & `ConversationKeys` pada folder `%TEMP%` terisolasi (tidak menyentuh `chat_keys.dat` asli). |
+| `check-network [url]` | — | Uji koneksi HTTPS ke X API menggunakan parameter `X_TLS_PROTOCOL` & `X_PROXY_*` yang aktif. |
 
 ---
 
@@ -85,6 +87,13 @@ Jalankan `SocialMediaIntegration.Chat.exe --help` (atau tanpa argumen) untuk mel
 | `X_DM_EVENTS_MAX_PAGES` | Opsional | Maks halaman pagination `/2/dm_events` per run (default `5` = maks 500 event terbaru; `0` = semua). |
 | `CRM_REPLY_BODY_ATTRIBUTE` | Opsional | Override nama atribut isi balasan CRM (default: `bi_replybody`). |
 | `CRM_REPLY_DIRECTION`, `CRM_REPLY_STATUS_OPEN`, `CRM_REPLY_STATUS_SENT`, `CRM_REPLY_STATUS_INACTIVE` | Opsional | Override kode option set CRM (default: `157570001`, `1`, `157570001`, `statecode=1`). |
+| `X_TLS_PROTOCOL`, `CRM_TLS_PROTOCOL` | Opsional | Versi TLS (single atau multi): `default`, `tls12`, `tls13`, `tls12,tls13` (atau `tls11`, `tls10`). |
+| `X_TLS_IGNORE_CERT_ERRORS`, `CRM_TLS_IGNORE_CERT_ERRORS` | Opsional | `true`/`false` (default `false`): lewati validasi sertifikat TLS (khusus uji/CA internal). |
+| `X_PROXY_MODE`, `CRM_PROXY_MODE` | Opsional | `auto` / `system` / `none` (`direct`) / `custom`. |
+| `X_PROXY_URL`, `CRM_PROXY_URL` | Opsional | URL proxy: `http://host:port`, `https://...`, `socks5://...`, `socks4://...`, `socks4a://...`, atau `none` (mendukung `http://user:pass@host:port`). |
+| `X_PROXY_USERNAME`, `X_PROXY_PASSWORD`, `X_PROXY_DOMAIN` | Opsional | Kredensial proxy (`DOMAIN\user` didukung; juga tersedia prefix `CRM_PROXY_*`). |
+| `X_PROXY_AUTH_TYPE`, `X_PROXY_USE_DEFAULT_CREDENTIALS` | Opsional | Metode auth proxy (`auto`, `basic`, `ntlm`, `negotiate`, `digest`) atau `true` untuk SSO akun Windows/AD. |
+| `X_PROXY_BYPASS`, `X_HTTP_TIMEOUT_SEC`, `CRM_BYPASS_PROXY` | Opsional | Host bypass (dipisah koma), timeout detik (`5`–`600`), atau `CRM_BYPASS_PROXY=true` agar CRM selalu direct. |
 
 ---
 
