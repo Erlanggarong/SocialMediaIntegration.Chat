@@ -171,6 +171,8 @@
     var SYNC_ACTION_NAME = "bi_TwitterSyncInbox";
     var SYNC_COOLDOWN_MS = 20000; // jeda minimal antar klik sync ke X API (20 detik)
     var ENTITY_LOGICAL_NAME = "bi_twitter";
+    var BI_TWITTER_ID_CONFIG_NAME = "BI Twitter Id";
+    var CONTACT_TWITTER_ID_FIELD = "bi_twitterid";
 
     var state = {
       mode: "dm",          // "dm" | "mention"
@@ -190,7 +192,8 @@
         bi_precontact: "bi_precontacts",
         systemuser: "systemusers"
       },
-      currentUserId: null,
+      biTwitterId: null,      // nilai new_configuration 'BI Twitter Id'
+      biSenderContactId: null, // contactid pemilik BI Twitter Id (untuk From)
       sending: false,
       syncing: false,
       lastSyncAt: { dm: 0, mention: 0 },
@@ -436,10 +439,9 @@
     function getRegardingInfo(r) {
       if (!r || !r._regardingobjectid_value) return null;
       var entity = r["_regardingobjectid_value@Microsoft.Dynamics.CRM.lookuplogicalname"] || "";
-      if (!entity) return null;
       return {
         id: r._regardingobjectid_value,
-        entity: entity,
+        entity: entity || "incident",
         name: r["_regardingobjectid_value@OData.Community.Display.V1.FormattedValue"] || ""
       };
     }
@@ -462,7 +464,7 @@
 
       return apiFetch(path, {
         headers: {
-          "Prefer": 'odata.include-annotations="Microsoft.Dynamics.CRM.lookuplogicalname,OData.Community.Display.V1.FormattedValue"'
+          "Prefer": 'odata.include-annotations="*"'
         }
       }).then(function (res) {
         state.records = (res.data && res.data.value) ? res.data.value : [];
@@ -933,64 +935,136 @@
       });
     }
 
-    function getCurrentCrmUserId() {
-      if (state.currentUserId) return Promise.resolve(state.currentUserId);
-      var xrm = getXrm();
-      try {
-        var raw = null;
-        if (xrm && xrm.Utility && xrm.Utility.getGlobalContext) {
-          var ctx = xrm.Utility.getGlobalContext();
-          if (ctx && ctx.userSettings && ctx.userSettings.userId) raw = ctx.userSettings.userId;
-        }
-        if (!raw && xrm && xrm.Page && xrm.Page.context && xrm.Page.context.getUserId) {
-          raw = xrm.Page.context.getUserId();
-        }
-        var cleaned = cleanGuid(raw);
-        if (cleaned) {
-          state.currentUserId = cleaned;
-          return Promise.resolve(cleaned);
-        }
-      } catch (e) { /* fallback ke WhoAmI */ }
+    function escOData(s) {
+      return String(s || "").replace(/'/g, "''");
+    }
 
-      return apiFetch("WhoAmI").then(function (res) {
-        var uid = cleanGuid(res.data && res.data.UserId);
-        if (uid) state.currentUserId = uid;
-        return uid || null;
+    function findContactByTwitterId(twitterId) {
+      var tid = String(twitterId || "").trim();
+      if (!tid) return Promise.resolve(null);
+      var filter = CONTACT_TWITTER_ID_FIELD + " eq '" + escOData(tid) + "'";
+      var path = "contacts?$filter=" + encodeURIComponent(filter) +
+                 "&$select=contactid&$orderby=statecode asc,modifiedon desc&$top=1";
+      return apiFetch(path).then(function (res) {
+        var rows = (res.data && res.data.value) || [];
+        if (rows.length === 0) return null;
+        var cid = cleanGuid(rows[0].contactid);
+        return cid ? { id: cid, entity: "contact" } : null;
       }).catch(function () {
         return null;
       });
     }
 
-    function resolveConversationRecipient(conv) {
-      var fromPrecontact = conv.precontactId
-        ? apiFetch("bi_precontacts(" + cleanGuid(conv.precontactId) + ")?$select=_bi_contact_value")
-            .then(function (res) {
-              var cid = cleanGuid(res.data && res.data._bi_contact_value);
-              return cid ? { id: cid, entity: "contact" } : null;
-            })
-            .catch(function () { return null; })
-        : Promise.resolve(null);
+    function getBiTwitterIdFromConfig() {
+      if (state.biTwitterId) return Promise.resolve(state.biTwitterId);
+      var filter = "new_name eq '" + escOData(BI_TWITTER_ID_CONFIG_NAME) + "' and statecode eq 0";
+      var path = "new_configurations?$filter=" + encodeURIComponent(filter) + "&$select=new_value&$top=1";
+      return apiFetch(path).then(function (res) {
+        var rows = (res.data && res.data.value) || [];
+        var val = rows.length > 0 && rows[0].new_value ? String(rows[0].new_value).trim() : "";
+        if (val) state.biTwitterId = val;
+        return val || null;
+      }).catch(function () {
+        return null;
+      });
+    }
 
-      return fromPrecontact.then(function (found) {
-        if (found) return found;
-        if (!conv.primaryActivityId) return null;
-        var filter = "_activityid_value eq " + cleanGuid(conv.primaryActivityId) + " and participationtypemask eq 1";
-        var path = "activityparties?$filter=" + encodeURIComponent(filter) + "&$select=_partyid_value&$top=5";
-        return apiFetch(path, {
-          headers: { "Prefer": 'odata.include-annotations="Microsoft.Dynamics.CRM.lookuplogicalname"' }
-        }).then(function (res) {
-          var rows = (res.data && res.data.value) || [];
-          for (var i = 0; i < rows.length; i++) {
-            var pid = cleanGuid(rows[i]._partyid_value);
-            var pent = rows[i]["_partyid_value@Microsoft.Dynamics.CRM.lookuplogicalname"] || "";
-            if (pid && pent && pent !== "systemuser") {
-              return { id: pid, entity: pent };
-            }
+    function resolveBiSenderContact() {
+      if (state.biSenderContactId) {
+        return Promise.resolve({ id: state.biSenderContactId, entity: "contact" });
+      }
+      return getBiTwitterIdFromConfig().then(function (biTwitterId) {
+        if (!biTwitterId) return null;
+        return findContactByTwitterId(biTwitterId).then(function (found) {
+          if (found && found.id) {
+            state.biSenderContactId = found.id;
+            return found;
           }
-          return null;
-        }).catch(function () {
-          return null;
+          // Fallback: cek relasi bi_precontact milik BI Twitter Id bila field contact.bi_twitterid kosong
+          var filter = "bi_id eq '" + escOData(biTwitterId) + "' and bi_source eq 3";
+          var path = "bi_precontacts?$filter=" + encodeURIComponent(filter) + "&$select=_bi_contact_value&$top=1";
+          return apiFetch(path).then(function (res) {
+            var rows = (res.data && res.data.value) || [];
+            var cid = rows.length > 0 ? cleanGuid(rows[0]._bi_contact_value) : "";
+            if (cid) {
+              state.biSenderContactId = cid;
+              return { id: cid, entity: "contact" };
+            }
+            return null;
+          }).catch(function () { return null; });
         });
+      });
+    }
+
+    function resolvePrecontactId(conv) {
+      if (conv.precontactId) return Promise.resolve(cleanGuid(conv.precontactId));
+      var tid = String(conv.userId || "").trim();
+      if (!tid) return Promise.resolve(null);
+      var filter = "bi_id eq '" + escOData(tid) + "' and bi_source eq 3";
+      var path = "bi_precontacts?$filter=" + encodeURIComponent(filter) + "&$select=bi_precontactid&$top=1";
+      return apiFetch(path).then(function (res) {
+        var rows = (res.data && res.data.value) || [];
+        var pid = rows.length > 0 ? cleanGuid(rows[0].bi_precontactid) : "";
+        return pid || null;
+      }).catch(function () {
+        return null;
+      });
+    }
+
+    function resolveConversationRecipient(conv, precontactId) {
+      // 1. Utama: lookup Contact langsung berdasarkan field bi_twitterid
+      return findContactByTwitterId(conv.userId).then(function (byTwitterId) {
+        if (byTwitterId) return byTwitterId;
+
+        // 2. Fallback: ambil _bi_contact_value dari Pre-Contact
+        var fromPrecontact = precontactId
+          ? apiFetch("bi_precontacts(" + cleanGuid(precontactId) + ")?$select=_bi_contact_value")
+              .then(function (res) {
+                var cid = cleanGuid(res.data && res.data._bi_contact_value);
+                return cid ? { id: cid, entity: "contact" } : null;
+              })
+              .catch(function () { return null; })
+          : Promise.resolve(null);
+
+        return fromPrecontact.then(function (found) {
+          if (found) return found;
+          if (!conv.primaryActivityId) return null;
+          // 3. Fallback terakhir: ambil From party dari pesan incoming
+          var filter = "_activityid_value eq " + cleanGuid(conv.primaryActivityId) + " and participationtypemask eq 1";
+          var path = "activityparties?$filter=" + encodeURIComponent(filter) + "&$select=_partyid_value&$top=5";
+          return apiFetch(path, {
+            headers: { "Prefer": 'odata.include-annotations="*"' }
+          }).then(function (res) {
+            var rows = (res.data && res.data.value) || [];
+            for (var i = 0; i < rows.length; i++) {
+              var pid = cleanGuid(rows[i]._partyid_value);
+              var pent = rows[i]["_partyid_value@Microsoft.Dynamics.CRM.lookuplogicalname"] || "";
+              if (pid && pent && pent !== "systemuser") {
+                return { id: pid, entity: pent };
+              }
+            }
+            return null;
+          }).catch(function () {
+            return null;
+          });
+        });
+      });
+    }
+
+    function fetchLatestRegardingForConversation(conv, isDm) {
+      var tid = String(conv.userId || "").trim();
+      if (!tid) return Promise.resolve(null);
+      var filter = "bi_isdirectmessage eq " + (isDm ? "true" : "false") +
+                   " and bi_userid eq '" + escOData(tid) + "' and _regardingobjectid_value ne null";
+      var path = "bi_twitters?$filter=" + encodeURIComponent(filter) +
+                 "&$select=_regardingobjectid_value&$orderby=modifiedon desc&$top=1";
+      return apiFetch(path, {
+        headers: { "Prefer": 'odata.include-annotations="*"' }
+      }).then(function (res) {
+        var rows = (res.data && res.data.value) || [];
+        return rows.length > 0 ? getRegardingInfo(rows[0]) : null;
+      }).catch(function () {
+        return null;
       });
     }
 
@@ -1007,30 +1081,42 @@
         }
       }
 
-      return Promise.all([
-        ensureTwitterMetadata(),
-        getCurrentCrmUserId(),
-        resolveConversationRecipient(conv),
-        targetRegarding ? getEntitySetName(targetRegarding.entity) : Promise.resolve(null)
-      ]).then(function (results) {
-        var relMap = results[0];
-        var myUserId = results[1];
-        var recipient = results[2];
-        var regardingSet = results[3];
+      // Bila di cache lokal belum ada Regarding (mis. agen baru saja Convert to Case sebelum auto-refresh),
+      // cek langsung ke CRM agar Regarding tetap langsung terisi.
+      var regardingPromise = targetRegarding
+        ? Promise.resolve(targetRegarding)
+        : fetchLatestRegardingForConversation(conv, isDm);
 
-        var recipientSetPromise = recipient
-          ? getEntitySetName(recipient.entity)
-          : Promise.resolve(null);
+      return Promise.all([resolvePrecontactId(conv), regardingPromise]).then(function (base) {
+        var precontactId = base[0];
+        var resolvedRegarding = base[1];
 
-        return recipientSetPromise.then(function (recipientSet) {
-          return {
-            relMap: relMap,
-            myUserId: myUserId,
-            recipient: recipient,
-            recipientSet: recipientSet,
-            regarding: targetRegarding,
-            regardingSet: regardingSet
-          };
+        return Promise.all([
+          ensureTwitterMetadata(),
+          resolveBiSenderContact(),
+          resolveConversationRecipient(conv, precontactId),
+          resolvedRegarding ? getEntitySetName(resolvedRegarding.entity) : Promise.resolve(null)
+        ]).then(function (results) {
+          var relMap = results[0];
+          var sender = results[1];
+          var recipient = results[2];
+          var regardingSet = results[3];
+
+          var recipientSetPromise = recipient
+            ? getEntitySetName(recipient.entity)
+            : Promise.resolve(null);
+
+          return recipientSetPromise.then(function (recipientSet) {
+            return {
+              relMap: relMap,
+              precontactId: precontactId,
+              sender: sender,
+              recipient: recipient,
+              recipientSet: recipientSet,
+              regarding: resolvedRegarding,
+              regardingSet: regardingSet
+            };
+          });
         });
       });
     }
@@ -1075,11 +1161,11 @@
       var createdId = null;
 
       resolveReplyHeaderBindings(conv, isDm).then(function (ctx) {
-        // 1. Precontact dari header percakapan
-        if (conv.precontactId) {
+        // 1. Precontact dari header percakapan / lookup bi_precontact (bi_id = conv.userId)
+        if (ctx.precontactId) {
           var preNav = getLookupNavName(ctx.relMap, "bi_precontact", "bi_precontact", "bi_Precontact_bi_twitter");
           if (preNav) {
-            body[preNav + "@odata.bind"] = "/bi_precontacts(" + cleanGuid(conv.precontactId) + ")";
+            body[preNav + "@odata.bind"] = "/bi_precontacts(" + cleanGuid(ctx.precontactId) + ")";
           }
         }
 
@@ -1092,11 +1178,13 @@
           }
         }
 
-        // 3. Activity Parties: From (User CRM pengirim) & To (Contact/penerima dari header)
+        // 3. Activity Parties:
+        //    - From (1): Contact dengan bi_twitterid = new_configuration['BI Twitter Id']
+        //    - To   (2): Contact dengan bi_twitterid = conv.userId (fallback Precontact/incoming From)
         var parties = [];
-        if (ctx.myUserId) {
+        if (ctx.sender && ctx.sender.id) {
           parties.push({
-            "partyid_systemuser@odata.bind": "/systemusers(" + ctx.myUserId + ")",
+            "partyid_contact@odata.bind": "/contacts(" + cleanGuid(ctx.sender.id) + ")",
             participationtypemask: 1
           });
         }
